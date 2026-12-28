@@ -1,3 +1,4 @@
+# NyeMus versi 5
 mkdir -p app/src/main/java/id/nyemus/app app/src/main/assets app/src/main/res/mipmap-xxxhdpi
 cat > app/build.gradle <<'SELESAI'
 plugins { id 'com.android.application' version '8.7.3' }
@@ -5,7 +6,7 @@ android {
     namespace 'id.nyemus.app'
     compileSdk 34
     signingConfigs { debug { storeFile file('debug.keystore'); storePassword 'android'; keyAlias 'androiddebugkey'; keyPassword 'android' } }
-    defaultConfig { applicationId 'id.nyemus.app'; minSdk 26; targetSdk 34; versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int); versionName '1.0' }
+    defaultConfig { applicationId 'id.nyemus.app'; minSdk 26; targetSdk 34; versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int); versionName '5' }
 }
 SELESAI
 cat > settings.gradle <<'SELESAI'
@@ -24,7 +25,7 @@ cat > app/src/main/AndroidManifest.xml <<'SELESAI'
   <uses-permission android:name="android.permission.WAKE_LOCK"/>
   <application android:label="NyeMus" android:icon="@mipmap/ic_launcher" android:allowBackup="true"
       android:theme="@android:style/Theme.Material.NoActionBar">
-    <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask"
+    <activity android:name=".MainActivity" android:exported="true" android:excludeFromRecents="true" android:launchMode="singleTask"
         android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode">
       <intent-filter>
         <action android:name="android.intent.action.MAIN"/>
@@ -413,13 +414,34 @@ public class PlayerService extends Service {
 SELESAI
 cp index.html app/src/main/assets/
 cat >> app/src/main/assets/index.html <<'TAMBAHAN'
-<style>.volume-wrap { display: none !important; }</style>
+<style>.volume-wrap { display: none !important; }
+#side { margin-left: auto; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+#eq { display: flex; align-items: flex-end; gap: 3px; height: 22px; }
+#eq i { width: 4px; height: 100%; border-radius: 2px; background: linear-gradient(#d4ff00, #22c55e); transform-origin: bottom; transform: scaleY(.25); }
+#eq.on i { animation: eq .9s ease-in-out infinite alternate; }
+#eq i:nth-child(2n) { animation-delay: -.5s !important; }
+#eq i:nth-child(3n) { animation-delay: -.8s !important; }
+@keyframes eq { from { transform: scaleY(.2); } to { transform: scaleY(1); } }
+#mix { display: flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 999px; border: 1px solid #3f6b1f; background: #14240f; color: #a3e635; font-size: 12px; font-weight: 600; }
+#mix svg { width: 14px; height: 14px; }</style>
 <script>
 (() => {
   let st = { id: null, playing: false, pos: 0, dur: 0 };
   const el = i => document.getElementById(i);
   let shown = "";
-  document.querySelector(".logo-sub").textContent = "(Nyetel Musik) v4";
+  const side = document.createElement("div");
+  side.id = "side";
+  side.innerHTML = '<div id="eq">' + "<i></i>".repeat(7) + '</div><button id="mix">' + el("btn-shuffle").innerHTML + "<span>Acak Putar</span></button>";
+  const brand = document.querySelector(".logo-sub").parentElement.parentElement;
+  brand.style.cssText += ";display:flex;align-items:center;width:100%";
+  brand.appendChild(side);
+  el("mix").onclick = () => {
+    const list = getFilteredTracks();
+    if (!list.length) return;
+    if (!isShuffle) el("btn-shuffle").click();
+    const t = list[Math.floor(Math.random() * list.length)];
+    if (t.id === st.id) Android.command("next"); else playTrack(t.id);
+  };
   Object.defineProperty(audio, "paused", { configurable: true, get: () => !st.playing });
   updatePlayButtonUI = () => { btnPlay.innerHTML = st.playing ? SVG_PAUSE : SVG_PLAY; };
   playTrack = id => {
@@ -444,6 +466,7 @@ cat >> app/src/main/assets/index.html <<'TAMBAHAN'
   setInterval(() => {
     const now = JSON.parse(Android.status());
     st = now;
+    el("eq").classList.toggle("on", st.playing);
     el("seek-bar").value = st.dur ? st.pos / st.dur * 100 : 0;
     el("time-current").textContent = formatTime(st.pos / 1000);
     el("time-total").textContent = formatTime(st.dur / 1000);
@@ -462,4 +485,4 @@ cat >> app/src/main/assets/index.html <<'TAMBAHAN'
 </script>
 TAMBAHAN
 cp debug.keystore app/
-grep 'id="logo"' index.html | sed 's/.*base64,//; s/".*//' | base64 -d > app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+grep -o 'src="data:image/png;base64,[^"]*' index.html | head -n 1 | sed 's/.*base64,//' | base64 -d > app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
