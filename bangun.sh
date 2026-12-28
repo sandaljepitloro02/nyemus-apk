@@ -1,4 +1,4 @@
-# NyeMus versi 5
+# NyeMus versi 6
 mkdir -p app/src/main/java/id/nyemus/app app/src/main/assets app/src/main/res/mipmap-xxxhdpi
 cat > app/build.gradle <<'SELESAI'
 plugins { id 'com.android.application' version '8.7.3' }
@@ -6,7 +6,7 @@ android {
     namespace 'id.nyemus.app'
     compileSdk 34
     signingConfigs { debug { storeFile file('debug.keystore'); storePassword 'android'; keyAlias 'androiddebugkey'; keyPassword 'android' } }
-    defaultConfig { applicationId 'id.nyemus.app'; minSdk 26; targetSdk 34; versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int); versionName '5' }
+    defaultConfig { applicationId 'id.nyemus.app'; minSdk 26; targetSdk 34; versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int); versionName '6' }
 }
 SELESAI
 cat > settings.gradle <<'SELESAI'
@@ -184,6 +184,21 @@ public class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() { moveTaskToBack(true); }
+
+    // Saat musik diputar, hapus kartu aplikasi begitu pengguna keluar; layanan pemutar tetap berjalan
+    private void lepasKartu() {
+        if (PlayerService.playing && !isFinishing()) finishAndRemoveTask();
+    }
+
+    @Override protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        lepasKartu();
+    }
+
+    @Override protected void onStop() {
+        super.onStop();
+        if (getSystemService(android.os.PowerManager.class).isInteractive() && !isChangingConfigurations()) lepasKartu();
+    }
 
     @Override protected void onDestroy() {
         if (web.getContext() == wrapper && wrapper.getBaseContext() == this) {
