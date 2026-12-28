@@ -92,7 +92,7 @@ public class MainActivity extends Activity {
             send(new Intent("play").putExtra("queue", queue).putExtra("index", index));
         }
         @JavascriptInterface public void command(String name) {
-            if (PlayerService.id != null) send(new Intent(name));
+            send(new Intent(name));
         }
         @JavascriptInterface public void seek(float part) {
             if (PlayerService.id != null) send(new Intent("seek").putExtra("part", part));
@@ -103,6 +103,12 @@ public class MainActivity extends Activity {
         }
         @JavascriptInterface public String status() {
             try {
+                if (PlayerService.id == null) {
+                    SharedPreferences sp = app.getSharedPreferences("nyemus", Context.MODE_PRIVATE);
+                    JSONObject last = new JSONArray(sp.getString("queue", "[]")).optJSONObject(sp.getInt("index", 0));
+                    return new JSONObject().put("id", last == null ? JSONObject.NULL : last.optString("id"))
+                        .put("playing", false).put("pos", sp.getInt("pos", 0)).put("dur", sp.getInt("dur", 0)).toString();
+                }
                 return new JSONObject().put("id", PlayerService.id == null ? JSONObject.NULL : PlayerService.id)
                     .put("playing", PlayerService.playing).put("pos", PlayerService.pos).put("dur", PlayerService.dur).toString();
             } catch (Exception e) { return "{}"; }
@@ -208,7 +214,7 @@ public class PlayerService extends Service {
     static volatile int pos, dur;
 
     private JSONArray queue = new JSONArray();
-    private int index, errors;
+    private int index, errors, resumeAt, ticks;
     private boolean ready, wantPlay, resumeOnFocus;
     private MediaPlayer player;
     private MediaSession session;
@@ -218,6 +224,7 @@ public class PlayerService extends Service {
     private final Runnable tick = new Runnable() {
         @Override public void run() {
             if (ready) pos = player.getCurrentPosition();
+            if (playing && ++ticks % 6 == 0) save();
             handler.postDelayed(this, 500);
         }
     };
@@ -250,6 +257,7 @@ public class PlayerService extends Service {
             ready = true;
             errors = 0;
             dur = p.getDuration();
+            if (resumeAt > 0) { p.seekTo(resumeAt); pos = resumeAt; resumeAt = 0; }
             if (wantPlay) p.start();
             show();
         });
@@ -283,7 +291,16 @@ public class PlayerService extends Service {
             index = i.getIntExtra("index", 0);
             errors = 0;
             load();
-        } else if (queue.length() == 0) stopSelf();
+        } else if (queue.length() == 0) {
+            SharedPreferences sp = getSharedPreferences("nyemus", MODE_PRIVATE);
+            try { queue = new JSONArray(sp.getString("queue", "[]")); } catch (Exception e) { queue = new JSONArray(); }
+            index = sp.getInt("index", 0);
+            resumeAt = sp.getInt("pos", 0);
+            if (queue.length() == 0) stopSelf();
+            else if (a.equals("next")) skip(1);
+            else if (a.equals("prev")) skip(-1);
+            else load();
+        }
         else if (a.equals("toggle")) { if (wantPlay) pause(); else resume(); }
         else if (a.equals("next")) skip(1);
         else if (a.equals("prev")) skip(-1);
@@ -299,7 +316,7 @@ public class PlayerService extends Service {
     private void load() {
         if (queue.length() == 0) return;
         ready = false;
-        pos = 0;
+        pos = resumeAt;
         dur = 0;
         id = song().optString("id");
         wantPlay = am.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
@@ -318,6 +335,7 @@ public class PlayerService extends Service {
     private void skip(int step) {
         int n = queue.length();
         if (n == 0) return;
+        resumeAt = 0;
         if (shuffle && step > 0 && n > 1) index = (index + 1 + (int) (Math.random() * (n - 1))) % n;
         else index = (index + step + n) % n;
         load();
@@ -351,7 +369,14 @@ public class PlayerService extends Service {
         return new Notification.Action.Builder(icon, label, p).build();
     }
 
+    private void save() {
+        if (queue.length() == 0) return;
+        getSharedPreferences("nyemus", MODE_PRIVATE).edit().putString("queue", queue.toString())
+            .putInt("index", index).putInt("pos", pos).putInt("dur", dur > 0 ? dur : getSharedPreferences("nyemus", MODE_PRIVATE).getInt("dur", 0)).apply();
+    }
+
     private void show() {
+        save();
         String title = song().optString("title", "NyeMus"), artist = song().optString("artist", "");
         session.setMetadata(new MediaMetadata.Builder()
             .putString(MediaMetadata.METADATA_KEY_TITLE, title)
@@ -393,6 +418,8 @@ cat >> app/src/main/assets/index.html <<'TAMBAHAN'
 (() => {
   let st = { id: null, playing: false, pos: 0, dur: 0 };
   const el = i => document.getElementById(i);
+  let shown = "";
+  document.querySelector(".logo-sub").textContent = "(Nyetel Musik) v4";
   Object.defineProperty(audio, "paused", { configurable: true, get: () => !st.playing });
   updatePlayButtonUI = () => { btnPlay.innerHTML = st.playing ? SVG_PAUSE : SVG_PLAY; };
   playTrack = id => {
@@ -416,17 +443,20 @@ cat >> app/src/main/assets/index.html <<'TAMBAHAN'
   el("seek-bar").oninput = e => Android.seek(e.target.value / 100);
   setInterval(() => {
     const now = JSON.parse(Android.status());
-    const changed = now.id !== st.id || now.playing !== st.playing;
     st = now;
     el("seek-bar").value = st.dur ? st.pos / st.dur * 100 : 0;
     el("time-current").textContent = formatTime(st.pos / 1000);
     el("time-total").textContent = formatTime(st.dur / 1000);
-    if (!changed || !tracks.length) return;
+    const key = st.id + " " + st.playing;
+    if (key === shown || !tracks.length) return;
+    const first = !shown;
+    shown = key;
     currentTrackId = st.id;
     const t = tracks.find(x => x.id === st.id);
     if (t) { el("now-title").textContent = t.title; el("now-artist").textContent = t.artist; }
     updatePlayButtonUI();
     renderTracks();
+    if (first) document.querySelector(".track-item.playing")?.scrollIntoView({ block: "center" });
   }, 500);
 })();
 </script>
