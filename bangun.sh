@@ -1,4 +1,4 @@
-# NyeMus versi 6
+# NyeMus versi 7
 mkdir -p app/src/main/java/id/nyemus/app app/src/main/assets app/src/main/res/mipmap-xxxhdpi
 cat > app/build.gradle <<'SELESAI'
 plugins { id 'com.android.application' version '8.7.3' }
@@ -6,7 +6,7 @@ android {
     namespace 'id.nyemus.app'
     compileSdk 34
     signingConfigs { debug { storeFile file('debug.keystore'); storePassword 'android'; keyAlias 'androiddebugkey'; keyPassword 'android' } }
-    defaultConfig { applicationId 'id.nyemus.app'; minSdk 26; targetSdk 34; versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int); versionName '6' }
+    defaultConfig { applicationId 'id.nyemus.app'; minSdk 26; targetSdk 34; versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int); versionName '7' }
 }
 SELESAI
 cat > settings.gradle <<'SELESAI'
@@ -32,7 +32,7 @@ cat > app/src/main/AndroidManifest.xml <<'SELESAI'
         <category android:name="android.intent.category.LAUNCHER"/>
       </intent-filter>
     </activity>
-    <service android:name=".PlayerService" android:exported="false" android:foregroundServiceType="mediaPlayback"/>
+    <service android:name=".PlayerService" android:process=":pemutar" android:exported="false" android:foregroundServiceType="mediaPlayback"/>
   </application>
 </manifest>
 SELESAI
@@ -85,34 +85,42 @@ public class MainActivity extends Activity {
             return list.toString();
         }
 
+        private boolean shuffle, repeat;
+
         private void send(Intent i) {
-            try { app.startForegroundService(i.setClass(app, PlayerService.class)); }
+            try { app.startForegroundService(i.setClass(app, PlayerService.class)
+                .putExtra("shuffle", shuffle).putExtra("repeat", repeat)); }
             catch (Exception e) { /* sistem menolak layanan */ }
+        }
+        @SuppressWarnings("deprecation")
+        private boolean running() {
+            for (android.app.ActivityManager.RunningServiceInfo r :
+                    app.getSystemService(android.app.ActivityManager.class).getRunningServices(50))
+                if (PlayerService.class.getName().equals(r.service.getClassName())) return true;
+            return false;
         }
         @JavascriptInterface public void play(String queue, int index) {
             send(new Intent("play").putExtra("queue", queue).putExtra("index", index));
         }
-        @JavascriptInterface public void command(String name) {
-            send(new Intent(name));
-        }
+        @JavascriptInterface public void command(String name) { send(new Intent(name)); }
         @JavascriptInterface public void seek(float part) {
-            if (PlayerService.id != null) send(new Intent("seek").putExtra("part", part));
+            if (running()) send(new Intent("seek").putExtra("part", part));
         }
-        @JavascriptInterface public void options(boolean shuffle, boolean repeat) {
-            PlayerService.shuffle = shuffle;
-            PlayerService.repeat = repeat;
+        @JavascriptInterface public void options(boolean s, boolean r) {
+            shuffle = s;
+            repeat = r;
+            if (running()) send(new Intent("options"));
         }
         @JavascriptInterface public String status() {
-            try {
-                if (PlayerService.id == null) {
-                    SharedPreferences sp = app.getSharedPreferences("nyemus", Context.MODE_PRIVATE);
-                    JSONObject last = new JSONArray(sp.getString("queue", "[]")).optJSONObject(sp.getInt("index", 0));
-                    return new JSONObject().put("id", last == null ? JSONObject.NULL : last.optString("id"))
-                        .put("playing", false).put("pos", sp.getInt("pos", 0)).put("dur", sp.getInt("dur", 0)).toString();
-                }
-                return new JSONObject().put("id", PlayerService.id == null ? JSONObject.NULL : PlayerService.id)
-                    .put("playing", PlayerService.playing).put("pos", PlayerService.pos).put("dur", PlayerService.dur).toString();
-            } catch (Exception e) { return "{}"; }
+            try (java.io.FileInputStream in = new java.io.FileInputStream(new java.io.File(app.getFilesDir(), "status.json"))) {
+                byte[] b = new byte[4096];
+                int n = in.read(b);
+                JSONObject o = new JSONObject(new String(b, 0, n, "UTF-8"));
+                if (!running()) o.put("playing", false);
+                return o.toString();
+            } catch (Exception e) {
+                return "{\"id\":null,\"playing\":false,\"pos\":0,\"dur\":0}";
+            }
         }
     }
 
@@ -185,21 +193,6 @@ public class MainActivity extends Activity {
 
     @Override public void onBackPressed() { moveTaskToBack(true); }
 
-    // Saat musik diputar, hapus kartu aplikasi begitu pengguna keluar; layanan pemutar tetap berjalan
-    private void lepasKartu() {
-        if (PlayerService.playing && !isFinishing()) finishAndRemoveTask();
-    }
-
-    @Override protected void onUserLeaveHint() {
-        super.onUserLeaveHint();
-        lepasKartu();
-    }
-
-    @Override protected void onStop() {
-        super.onStop();
-        if (getSystemService(android.os.PowerManager.class).isInteractive() && !isChangingConfigurations()) lepasKartu();
-    }
-
     @Override protected void onDestroy() {
         if (web.getContext() == wrapper && wrapper.getBaseContext() == this) {
             if (web.getParent() != null) ((ViewGroup) web.getParent()).removeView(web);
@@ -240,6 +233,7 @@ public class PlayerService extends Service {
     private final Runnable tick = new Runnable() {
         @Override public void run() {
             if (ready) pos = player.getCurrentPosition();
+            tulis();
             if (playing && ++ticks % 6 == 0) save();
             handler.postDelayed(this, 500);
         }
@@ -302,6 +296,14 @@ public class PlayerService extends Service {
         show();
         String a = i == null ? null : i.getAction();
         if (a == null) { stopSelf(); return START_NOT_STICKY; }
+        if (i.hasExtra("shuffle")) {
+            shuffle = i.getBooleanExtra("shuffle", false);
+            repeat = i.getBooleanExtra("repeat", false);
+        }
+        if (a.equals("options")) {
+            if (queue.length() == 0) stopSelf();
+            return START_NOT_STICKY;
+        }
         if (a.equals("play")) {
             try { queue = new JSONArray(i.getStringExtra("queue")); } catch (Exception e) { queue = new JSONArray(); }
             index = i.getIntExtra("index", 0);
@@ -385,8 +387,20 @@ public class PlayerService extends Service {
         return new Notification.Action.Builder(icon, label, p).build();
     }
 
+    private void tulis() {
+        if (queue.length() == 0) return;
+        try {
+            java.io.File t = new java.io.File(getFilesDir(), "status.tmp");
+            try (java.io.FileOutputStream o = new java.io.FileOutputStream(t)) {
+                o.write(new JSONObject().put("id", id).put("playing", playing).put("pos", pos).put("dur", dur).toString().getBytes("UTF-8"));
+            }
+            t.renameTo(new java.io.File(getFilesDir(), "status.json"));
+        } catch (Exception e) { /* status dicoba lagi pada detak berikutnya */ }
+    }
+
     private void save() {
         if (queue.length() == 0) return;
+        tulis();
         getSharedPreferences("nyemus", MODE_PRIVATE).edit().putString("queue", queue.toString())
             .putInt("index", index).putInt("pos", pos).putInt("dur", dur > 0 ? dur : getSharedPreferences("nyemus", MODE_PRIVATE).getInt("dur", 0)).apply();
     }
@@ -421,6 +435,7 @@ public class PlayerService extends Service {
         unregisterReceiver(noisy);
         am.abandonAudioFocusRequest(focus);
         ready = playing = false;
+        tulis();
         id = null;
         player.release();
         session.release();
