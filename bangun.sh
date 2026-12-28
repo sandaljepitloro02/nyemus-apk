@@ -21,6 +21,7 @@ cat > app/src/main/AndroidManifest.xml <<'SELESAI'
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+  <uses-permission android:name="android.permission.WAKE_LOCK"/>
   <application android:label="NyeMus" android:icon="@mipmap/ic_launcher" android:allowBackup="true"
       android:theme="@android:style/Theme.Material.NoActionBar">
     <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask"
@@ -39,30 +40,65 @@ package id.nyemus.app;
 
 import android.Manifest;
 import android.app.Activity;
-import android.content.ContentUris;
-import android.content.Intent;
+import android.app.AlertDialog;
+import android.content.*;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.MediaStore;
+import android.view.View;
+import android.view.ViewGroup;
 import android.webkit.*;
+import android.widget.EditText;
 import org.json.JSONArray;
 import org.json.JSONObject;
-import java.io.InputStream;
 
 public class MainActivity extends Activity {
     static WebView web;
+    static MutableContextWrapper wrapper;
+    static boolean adaIzin;
     static final String HOST = "nyemus.local";
 
-    @Override protected void onCreate(Bundle b) {
-        super.onCreate(b);
-        web = new WebView(this);
+    // Tetap dianggap terlihat agar musik tidak dihentikan saat layar ditutup
+    static class PlayerView extends WebView {
+        PlayerView(Context c) { super(c); }
+        @Override protected void onWindowVisibilityChanged(int v) { super.onWindowVisibilityChanged(View.VISIBLE); }
+    }
+
+    public static class Bridge {
+        private final Context app;
+        Bridge(Context c) { app = c; }
+
+        @JavascriptInterface public String tracks() {
+            JSONArray list = new JSONArray();
+            String[] cols = {"_id", "title", "artist", "duration", "date_added"};
+            try (Cursor c = app.getContentResolver().query(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, cols,
+                    "is_ringtone=0 AND is_notification=0 AND is_alarm=0", null, "date_added DESC")) {
+                while (c != null && c.moveToNext()) {
+                    list.put(new JSONObject().put("id", "m" + c.getLong(0)).put("title", c.getString(1))
+                        .put("artist", c.getString(2)).put("duration", Math.max(1, c.getLong(3) / 1000)).put("addedAt", c.getLong(4)));
+                }
+            } catch (Exception e) { /* izin ditolak: daftar kosong */ }
+            return list.toString();
+        }
+
+        @JavascriptInterface public void state(String title, String artist, boolean playing) {
+            try {
+                app.startForegroundService(new Intent(app, PlayerService.class)
+                    .putExtra("title", title).putExtra("artist", artist).putExtra("playing", playing));
+            } catch (Exception e) { /* sistem menolak layanan latar belakang */ }
+        }
+    }
+
+    static void create(final Context app) {
+        wrapper = new MutableContextWrapper(app);
+        web = new PlayerView(wrapper);
         web.getSettings().setJavaScriptEnabled(true);
         web.getSettings().setDomStorageEnabled(true);
         web.getSettings().setMediaPlaybackRequiresUserGesture(false);
-        web.setWebChromeClient(new WebChromeClient());
-        web.addJavascriptInterface(this, "Android");
+        web.addJavascriptInterface(new Bridge(app), "Android");
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
                 return !HOST.equals(r.getUrl().getHost());
@@ -74,50 +110,63 @@ public class MainActivity extends Activity {
                     String p = u.getPath().substring(1);
                     if (p.startsWith("audio/")) {
                         Uri song = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, Long.parseLong(p.substring(6)));
-                        InputStream in = getContentResolver().openInputStream(song);
-                        return new WebResourceResponse(getContentResolver().getType(song), null, in);
+                        return new WebResourceResponse(app.getContentResolver().getType(song), null, app.getContentResolver().openInputStream(song));
                     }
                     String type = p.endsWith(".png") ? "image/png" : p.endsWith(".html") ? "text/html" : "text/plain";
-                    return new WebResourceResponse(type, "UTF-8", getAssets().open(p));
+                    return new WebResourceResponse(type, "UTF-8", app.getAssets().open(p));
                 } catch (Exception e) {
                     return new WebResourceResponse("text/plain", "UTF-8", 404, "Tidak ada", null, null);
                 }
             }
         });
+    }
+
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        if (web == null) create(getApplicationContext());
+        if (web.getParent() != null) ((ViewGroup) web.getParent()).removeView(web);
+        wrapper.setBaseContext(this);
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override public boolean onJsConfirm(WebView v, String url, String msg, final JsResult result) {
+                new AlertDialog.Builder(MainActivity.this).setMessage(msg)
+                    .setPositiveButton("Ya", (d, w) -> result.confirm())
+                    .setNegativeButton("Batal", (d, w) -> result.cancel())
+                    .setOnCancelListener(d -> result.cancel()).show();
+                return true;
+            }
+            @Override public boolean onJsPrompt(WebView v, String url, String msg, String def, final JsPromptResult result) {
+                final EditText input = new EditText(MainActivity.this);
+                new AlertDialog.Builder(MainActivity.this).setMessage(msg).setView(input)
+                    .setPositiveButton("Simpan", (d, w) -> result.confirm(input.getText().toString()))
+                    .setNegativeButton("Batal", (d, w) -> result.cancel())
+                    .setOnCancelListener(d -> result.cancel()).show();
+                return true;
+            }
+        });
         setContentView(web);
-        String audio = Build.VERSION.SDK_INT >= 33 ? Manifest.permission.READ_MEDIA_AUDIO : Manifest.permission.READ_EXTERNAL_STORAGE;
+        String audio = audioPermission();
         requestPermissions(Build.VERSION.SDK_INT >= 33
             ? new String[]{audio, Manifest.permission.POST_NOTIFICATIONS} : new String[]{audio}, 1);
     }
 
+    private String audioPermission() {
+        return Build.VERSION.SDK_INT >= 33 ? Manifest.permission.READ_MEDIA_AUDIO : Manifest.permission.READ_EXTERNAL_STORAGE;
+    }
+
     @Override public void onRequestPermissionsResult(int code, String[] p, int[] r) {
-        web.loadUrl("https://" + HOST + "/index.html");
-    }
-
-    @JavascriptInterface public String tracks() {
-        JSONArray list = new JSONArray();
-        String[] cols = {"_id", "title", "artist", "duration", "date_added"};
-        try (Cursor c = getContentResolver().query(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, cols,
-                "is_ringtone=0 AND is_notification=0 AND is_alarm=0", null, "date_added DESC")) {
-            while (c != null && c.moveToNext()) {
-                list.put(new JSONObject().put("id", "m" + c.getLong(0)).put("title", c.getString(1))
-                    .put("artist", c.getString(2)).put("duration", Math.max(1, c.getLong(3) / 1000)).put("addedAt", c.getLong(4)));
-            }
-        } catch (Exception e) { /* izin ditolak: daftar kosong */ }
-        return list.toString();
-    }
-
-    @JavascriptInterface public void state(String title, String artist, boolean playing) {
-        startForegroundService(new Intent(this, PlayerService.class)
-            .putExtra("title", title).putExtra("artist", artist).putExtra("playing", playing));
+        boolean izin = checkSelfPermission(audioPermission()) == PackageManager.PERMISSION_GRANTED;
+        if (web.getUrl() == null || (izin && !adaIzin)) web.loadUrl("https://" + HOST + "/index.html");
+        adaIzin = izin;
     }
 
     @Override public void onBackPressed() { moveTaskToBack(true); }
 
     @Override protected void onDestroy() {
-        stopService(new Intent(this, PlayerService.class));
-        web.destroy();
-        web = null;
+        if (web.getContext() == wrapper && wrapper.getBaseContext() == this) {
+            if (web.getParent() != null) ((ViewGroup) web.getParent()).removeView(web);
+            web.setWebChromeClient(new WebChromeClient());
+            wrapper.setBaseContext(getApplicationContext());
+        }
         super.onDestroy();
     }
 }
@@ -131,9 +180,12 @@ import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.os.IBinder;
+import android.os.PowerManager;
 
 public class PlayerService extends Service {
     private MediaSession session;
+    private PowerManager.WakeLock lock;
+    private boolean sedangPutar;
 
     @Override public IBinder onBind(Intent i) { return null; }
 
@@ -148,6 +200,8 @@ public class PlayerService extends Service {
             @Override public void onSkipToPrevious() { js("playPrev()"); }
         });
         session.setActive(true);
+        lock = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "nyemus:putar");
+        lock.setReferenceCounted(false);
     }
 
     private void js(String code) {
@@ -169,6 +223,8 @@ public class PlayerService extends Service {
         }
         String title = i.getStringExtra("title"), artist = i.getStringExtra("artist");
         boolean playing = i.getBooleanExtra("playing", false);
+        sedangPutar = playing;
+        if (playing) lock.acquire(); else lock.acquire(30000);
         session.setMetadata(new MediaMetadata.Builder()
             .putString(MediaMetadata.METADATA_KEY_TITLE, title)
             .putString(MediaMetadata.METADATA_KEY_ARTIST, artist).build());
@@ -190,7 +246,12 @@ public class PlayerService extends Service {
         return START_NOT_STICKY;
     }
 
-    @Override public void onDestroy() { session.release(); }
+    @Override public void onTaskRemoved(Intent root) { if (!sedangPutar) stopSelf(); }
+
+    @Override public void onDestroy() {
+        if (lock.isHeld()) lock.release();
+        session.release();
+    }
 }
 SELESAI
 cp index.html app/src/main/assets/
