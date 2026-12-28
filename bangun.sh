@@ -84,11 +84,28 @@ public class MainActivity extends Activity {
             return list.toString();
         }
 
-        @JavascriptInterface public void state(String title, String artist, boolean playing) {
+        private void send(Intent i) {
+            try { app.startForegroundService(i.setClass(app, PlayerService.class)); }
+            catch (Exception e) { /* sistem menolak layanan */ }
+        }
+        @JavascriptInterface public void play(String queue, int index) {
+            send(new Intent("play").putExtra("queue", queue).putExtra("index", index));
+        }
+        @JavascriptInterface public void command(String name) {
+            if (PlayerService.id != null) send(new Intent(name));
+        }
+        @JavascriptInterface public void seek(float part) {
+            if (PlayerService.id != null) send(new Intent("seek").putExtra("part", part));
+        }
+        @JavascriptInterface public void options(boolean shuffle, boolean repeat) {
+            PlayerService.shuffle = shuffle;
+            PlayerService.repeat = repeat;
+        }
+        @JavascriptInterface public String status() {
             try {
-                app.startForegroundService(new Intent(app, PlayerService.class)
-                    .putExtra("title", title).putExtra("artist", artist).putExtra("playing", playing));
-            } catch (Exception e) { /* sistem menolak layanan latar belakang */ }
+                return new JSONObject().put("id", PlayerService.id == null ? JSONObject.NULL : PlayerService.id)
+                    .put("playing", PlayerService.playing).put("pos", PlayerService.pos).put("dur", PlayerService.dur).toString();
+            } catch (Exception e) { return "{}"; }
         }
     }
 
@@ -175,85 +192,244 @@ cat > app/src/main/java/id/nyemus/app/PlayerService.java <<'SELESAI'
 package id.nyemus.app;
 
 import android.app.*;
-import android.content.Intent;
-import android.media.MediaMetadata;
+import android.content.*;
+import android.media.*;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
-import android.os.IBinder;
-import android.os.PowerManager;
+import android.net.Uri;
+import android.os.*;
+import android.provider.MediaStore;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 public class PlayerService extends Service {
+    static volatile String id;
+    static volatile boolean playing, shuffle, repeat;
+    static volatile int pos, dur;
+
+    private JSONArray queue = new JSONArray();
+    private int index, errors;
+    private boolean ready, wantPlay, resumeOnFocus;
+    private MediaPlayer player;
     private MediaSession session;
-    private PowerManager.WakeLock lock;
-    private boolean sedangPutar;
+    private AudioManager am;
+    private AudioFocusRequest focus;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable tick = new Runnable() {
+        @Override public void run() {
+            if (ready) pos = player.getCurrentPosition();
+            handler.postDelayed(this, 500);
+        }
+    };
+    private final BroadcastReceiver noisy = new BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent i) { pause(); }
+    };
 
     @Override public IBinder onBind(Intent i) { return null; }
 
     @Override public void onCreate() {
         getSystemService(NotificationManager.class).createNotificationChannel(
             new NotificationChannel("musik", "Pemutaran musik", NotificationManager.IMPORTANCE_LOW));
+        am = getSystemService(AudioManager.class);
+        AudioAttributes attr = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build();
+        focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN).setAudioAttributes(attr)
+            .setOnAudioFocusChangeListener(change -> {
+                if (change == AudioManager.AUDIOFOCUS_GAIN) {
+                    if (resumeOnFocus) resume();
+                } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                    boolean was = wantPlay;
+                    pause();
+                    resumeOnFocus = was;
+                } else if (change == AudioManager.AUDIOFOCUS_LOSS) pause();
+            }, handler).build();
+        player = new MediaPlayer();
+        player.setAudioAttributes(attr);
+        player.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
+        player.setOnPreparedListener(p -> {
+            ready = true;
+            errors = 0;
+            dur = p.getDuration();
+            if (wantPlay) p.start();
+            show();
+        });
+        player.setOnCompletionListener(p -> {
+            if (repeat) { p.seekTo(0); p.start(); } else skip(1);
+        });
+        player.setOnErrorListener((p, what, extra) -> {
+            ready = false;
+            if (++errors < queue.length()) skip(1); else pause();
+            return true;
+        });
         session = new MediaSession(this, "NyeMus");
         session.setCallback(new MediaSession.Callback() {
-            @Override public void onPlay() { js("btnPlay.click()"); }
-            @Override public void onPause() { js("audio.pause()"); }
-            @Override public void onSkipToNext() { js("playNext()"); }
-            @Override public void onSkipToPrevious() { js("playPrev()"); }
+            @Override public void onPlay() { resume(); }
+            @Override public void onPause() { pause(); }
+            @Override public void onSkipToNext() { skip(1); }
+            @Override public void onSkipToPrevious() { skip(-1); }
+            @Override public void onSeekTo(long ms) { seek((int) ms); }
         });
         session.setActive(true);
-        lock = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "nyemus:putar");
-        lock.setReferenceCounted(false);
+        registerReceiver(noisy, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
+        handler.post(tick);
     }
 
-    private void js(String code) {
-        if (MainActivity.web != null) MainActivity.web.evaluateJavascript(code, null);
+    @Override public int onStartCommand(Intent i, int flags, int startId) {
+        show();
+        String a = i == null ? null : i.getAction();
+        if (a == null) { stopSelf(); return START_NOT_STICKY; }
+        if (a.equals("play")) {
+            try { queue = new JSONArray(i.getStringExtra("queue")); } catch (Exception e) { queue = new JSONArray(); }
+            index = i.getIntExtra("index", 0);
+            errors = 0;
+            load();
+        } else if (queue.length() == 0) stopSelf();
+        else if (a.equals("toggle")) { if (wantPlay) pause(); else resume(); }
+        else if (a.equals("next")) skip(1);
+        else if (a.equals("prev")) skip(-1);
+        else if (a.equals("seek")) seek((int) (dur * i.getFloatExtra("part", 0)));
+        return START_NOT_STICKY;
     }
 
-    private Notification.Action action(int icon, String name, int code) {
-        PendingIntent p = PendingIntent.getService(this, code,
-            new Intent(this, PlayerService.class).setAction(name), PendingIntent.FLAG_IMMUTABLE);
-        return new Notification.Action.Builder(icon, name, p).build();
+    private JSONObject song() {
+        JSONObject s = queue.optJSONObject(index);
+        return s == null ? new JSONObject() : s;
     }
 
-    @Override public int onStartCommand(Intent i, int flags, int id) {
-        if (i == null) { stopSelf(); return START_NOT_STICKY; }
-        String a = i.getAction();
-        if (a != null) {
-            js(a.equals("Berikutnya") ? "playNext()" : a.equals("Sebelumnya") ? "playPrev()" : "btnPlay.click()");
-            return START_NOT_STICKY;
+    private void load() {
+        if (queue.length() == 0) return;
+        ready = false;
+        pos = 0;
+        dur = 0;
+        id = song().optString("id");
+        wantPlay = am.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        playing = wantPlay;
+        try {
+            player.reset();
+            Uri u = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, Long.parseLong(id.substring(1)));
+            player.setDataSource(this, u);
+            player.prepareAsync();
+        } catch (Exception e) {
+            if (++errors < queue.length()) handler.post(() -> skip(1)); else pause();
         }
-        String title = i.getStringExtra("title"), artist = i.getStringExtra("artist");
-        boolean playing = i.getBooleanExtra("playing", false);
-        sedangPutar = playing;
-        if (playing) lock.acquire(); else lock.acquire(30000);
+        show();
+    }
+
+    private void skip(int step) {
+        int n = queue.length();
+        if (n == 0) return;
+        if (shuffle && step > 0 && n > 1) index = (index + 1 + (int) (Math.random() * (n - 1))) % n;
+        else index = (index + step + n) % n;
+        load();
+    }
+
+    private void resume() {
+        resumeOnFocus = false;
+        if (am.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return;
+        wantPlay = playing = true;
+        if (ready) player.start();
+        show();
+    }
+
+    private void pause() {
+        resumeOnFocus = false;
+        wantPlay = playing = false;
+        if (ready && player.isPlaying()) player.pause();
+        show();
+    }
+
+    private void seek(int ms) {
+        if (!ready) return;
+        player.seekTo(ms);
+        pos = ms;
+        show();
+    }
+
+    private Notification.Action action(int icon, String label, String command) {
+        PendingIntent p = PendingIntent.getForegroundService(this, command.hashCode(),
+            new Intent(this, PlayerService.class).setAction(command), PendingIntent.FLAG_IMMUTABLE);
+        return new Notification.Action.Builder(icon, label, p).build();
+    }
+
+    private void show() {
+        String title = song().optString("title", "NyeMus"), artist = song().optString("artist", "");
         session.setMetadata(new MediaMetadata.Builder()
             .putString(MediaMetadata.METADATA_KEY_TITLE, title)
-            .putString(MediaMetadata.METADATA_KEY_ARTIST, artist).build());
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, artist)
+            .putLong(MediaMetadata.METADATA_KEY_DURATION, dur).build());
         session.setPlaybackState(new PlaybackState.Builder()
             .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE
-                | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS)
-            .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
-                PlaybackState.PLAYBACK_POSITION_UNKNOWN, 1f).build());
+                | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS | PlaybackState.ACTION_SEEK_TO)
+            .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED, pos, playing ? 1f : 0f).build());
         PendingIntent open = PendingIntent.getActivity(this, 0,
             new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
         startForeground(1, new Notification.Builder(this, "musik")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentTitle(title).setContentText(artist).setContentIntent(open)
-            .addAction(action(android.R.drawable.ic_media_previous, "Sebelumnya", 1))
-            .addAction(action(playing ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play, "Putar/Jeda", 2))
-            .addAction(action(android.R.drawable.ic_media_next, "Berikutnya", 3))
+            .addAction(action(android.R.drawable.ic_media_previous, "Sebelumnya", "prev"))
+            .addAction(action(playing ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play, "Putar/Jeda", "toggle"))
+            .addAction(action(android.R.drawable.ic_media_next, "Berikutnya", "next"))
             .setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken()).setShowActionsInCompactView(0, 1, 2))
             .build());
-        return START_NOT_STICKY;
     }
 
-    @Override public void onTaskRemoved(Intent root) { if (!sedangPutar) stopSelf(); }
+    @Override public void onTaskRemoved(Intent root) { if (!playing) stopSelf(); }
 
     @Override public void onDestroy() {
-        if (lock.isHeld()) lock.release();
+        handler.removeCallbacksAndMessages(null);
+        unregisterReceiver(noisy);
+        am.abandonAudioFocusRequest(focus);
+        ready = playing = false;
+        id = null;
+        player.release();
         session.release();
     }
 }
 SELESAI
 cp index.html app/src/main/assets/
+cat >> app/src/main/assets/index.html <<'TAMBAHAN'
+<style>.volume-wrap { display: none !important; }</style>
+<script>
+(() => {
+  let st = { id: null, playing: false, pos: 0, dur: 0 };
+  const el = i => document.getElementById(i);
+  Object.defineProperty(audio, "paused", { configurable: true, get: () => !st.playing });
+  updatePlayButtonUI = () => { btnPlay.innerHTML = st.playing ? SVG_PAUSE : SVG_PLAY; };
+  playTrack = id => {
+    if (id === st.id) return Android.command("toggle");
+    let list = getFilteredTracks();
+    if (!list.some(t => t.id === id)) list = tracks;
+    const q = list.map(t => ({ id: t.id, title: t.title, artist: t.artist }));
+    Android.play(JSON.stringify(q), q.findIndex(t => t.id === id));
+  };
+  btnPlay.onclick = () => {
+    if (st.id) return Android.command("toggle");
+    const list = getFilteredTracks();
+    if (list.length) playTrack(list[0].id);
+  };
+  el("btn-next").onclick = () => Android.command("next");
+  el("btn-prev").onclick = () => Android.command("prev");
+  for (const i of ["btn-shuffle", "btn-repeat"]) {
+    const old = el(i).onclick;
+    el(i).onclick = e => { old(e); Android.options(isShuffle, isRepeat); };
+  }
+  el("seek-bar").oninput = e => Android.seek(e.target.value / 100);
+  setInterval(() => {
+    const now = JSON.parse(Android.status());
+    const changed = now.id !== st.id || now.playing !== st.playing;
+    st = now;
+    el("seek-bar").value = st.dur ? st.pos / st.dur * 100 : 0;
+    el("time-current").textContent = formatTime(st.pos / 1000);
+    el("time-total").textContent = formatTime(st.dur / 1000);
+    if (!changed || !tracks.length) return;
+    currentTrackId = st.id;
+    const t = tracks.find(x => x.id === st.id);
+    if (t) { el("now-title").textContent = t.title; el("now-artist").textContent = t.artist; }
+    updatePlayButtonUI();
+    renderTracks();
+  }, 500);
+})();
+</script>
+TAMBAHAN
 cp debug.keystore app/
 grep 'id="logo"' index.html | sed 's/.*base64,//; s/".*//' | base64 -d > app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
