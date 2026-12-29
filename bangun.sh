@@ -1,4 +1,4 @@
-# NyeMus versi 7
+# NyeMus versi 8
 mkdir -p app/src/main/java/id/nyemus/app app/src/main/assets app/src/main/res/mipmap-xxxhdpi
 cat > app/build.gradle <<'SELESAI'
 plugins { id 'com.android.application' version '8.7.3' }
@@ -6,7 +6,7 @@ android {
     namespace 'id.nyemus.app'
     compileSdk 34
     signingConfigs { debug { storeFile file('debug.keystore'); storePassword 'android'; keyAlias 'androiddebugkey'; keyPassword 'android' } }
-    defaultConfig { applicationId 'id.nyemus.app'; minSdk 26; targetSdk 34; versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int); versionName '7' }
+    defaultConfig { applicationId 'id.nyemus.app'; minSdk 26; targetSdk 34; versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int); versionName '8' }
 }
 SELESAI
 cat > settings.gradle <<'SELESAI'
@@ -85,7 +85,7 @@ public class MainActivity extends Activity {
             return list.toString();
         }
 
-        private boolean shuffle, repeat;
+        private boolean shuffle, repeat, repeatTercatat;
 
         private void send(Intent i) {
             try { app.startForegroundService(i.setClass(app, PlayerService.class)
@@ -117,6 +117,8 @@ public class MainActivity extends Activity {
                 int n = in.read(b);
                 JSONObject o = new JSONObject(new String(b, 0, n, "UTF-8"));
                 if (!running()) o.put("playing", false);
+                // Ikuti perubahan dari tombol notifikasi
+                else if (o.optBoolean("repeat") != repeatTercatat) repeat = repeatTercatat = o.optBoolean("repeat");
                 return o.toString();
             } catch (Exception e) {
                 return "{\"id\":null,\"playing\":false,\"pos\":0,\"dur\":0}";
@@ -286,6 +288,9 @@ public class PlayerService extends Service {
             @Override public void onSkipToNext() { skip(1); }
             @Override public void onSkipToPrevious() { skip(-1); }
             @Override public void onSeekTo(long ms) { seek((int) ms); }
+            @Override public void onCustomAction(String name, android.os.Bundle extras) {
+                if (name.equals("ulang")) ulang();
+            }
         });
         session.setActive(true);
         registerReceiver(noisy, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
@@ -319,6 +324,7 @@ public class PlayerService extends Service {
             else if (a.equals("prev")) skip(-1);
             else load();
         }
+        else if (a.equals("ulang")) ulang();
         else if (a.equals("toggle")) { if (wantPlay) pause(); else resume(); }
         else if (a.equals("next")) skip(1);
         else if (a.equals("prev")) skip(-1);
@@ -374,6 +380,11 @@ public class PlayerService extends Service {
         show();
     }
 
+    private void ulang() {
+        repeat = !repeat;
+        show();
+    }
+
     private void seek(int ms) {
         if (!ready) return;
         player.seekTo(ms);
@@ -392,7 +403,7 @@ public class PlayerService extends Service {
         try {
             java.io.File t = new java.io.File(getFilesDir(), "status.tmp");
             try (java.io.FileOutputStream o = new java.io.FileOutputStream(t)) {
-                o.write(new JSONObject().put("id", id).put("playing", playing).put("pos", pos).put("dur", dur).toString().getBytes("UTF-8"));
+                o.write(new JSONObject().put("id", id).put("playing", playing).put("pos", pos).put("dur", dur).put("repeat", repeat).toString().getBytes("UTF-8"));
             }
             t.renameTo(new java.io.File(getFilesDir(), "status.json"));
         } catch (Exception e) { /* status dicoba lagi pada detak berikutnya */ }
@@ -415,6 +426,8 @@ public class PlayerService extends Service {
         session.setPlaybackState(new PlaybackState.Builder()
             .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE
                 | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS | PlaybackState.ACTION_SEEK_TO)
+            .addCustomAction("ulang", repeat ? "Ulangi aktif" : "Ulangi",
+                repeat ? R.drawable.ic_ulang_aktif : R.drawable.ic_ulang)
             .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED, pos, playing ? 1f : 0f).build());
         PendingIntent open = PendingIntent.getActivity(this, 0,
             new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
@@ -424,6 +437,7 @@ public class PlayerService extends Service {
             .addAction(action(android.R.drawable.ic_media_previous, "Sebelumnya", "prev"))
             .addAction(action(playing ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play, "Putar/Jeda", "toggle"))
             .addAction(action(android.R.drawable.ic_media_next, "Berikutnya", "next"))
+            .addAction(action(repeat ? R.drawable.ic_ulang_aktif : R.drawable.ic_ulang, "Ulangi", "ulang"))
             .setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken()).setShowActionsInCompactView(0, 1, 2))
             .build());
     }
@@ -442,6 +456,17 @@ public class PlayerService extends Service {
     }
 }
 SELESAI
+mkdir -p app/src/main/res/drawable
+cat > app/src/main/res/drawable/ic_ulang.xml <<'SELESAI'
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+  <path android:fillColor="#FFFFFFFF" android:pathData="M7,7h10v3l4,-4 -4,-4v3H5v6h2V7zM17,17H7v-3l-4,4 4,4v-3h12v-6h-2v4z"/>
+</vector>
+SELESAI
+cat > app/src/main/res/drawable/ic_ulang_aktif.xml <<'SELESAI'
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+  <path android:fillColor="#FFFFFFFF" android:pathData="M7,7h10v3l4,-4 -4,-4v3H5v6h2V7zM17,17H7v-3l-4,4 4,4v-3h12v-6h-2v4zM13,15V9h-1l-2,1v1h1.5v4H13z"/>
+</vector>
+SELESAI
 cp index.html app/src/main/assets/
 cat >> app/src/main/assets/index.html <<'TAMBAHAN'
 <style>.volume-wrap { display: none !important; }
@@ -458,7 +483,7 @@ cat >> app/src/main/assets/index.html <<'TAMBAHAN'
 (() => {
   let st = { id: null, playing: false, pos: 0, dur: 0 };
   const el = i => document.getElementById(i);
-  let shown = "";
+  let shown = "", ulangTercatat = false;
   const side = document.createElement("div");
   side.id = "side";
   side.innerHTML = '<div id="eq">' + "<i></i>".repeat(7) + '</div><button id="mix">' + el("btn-shuffle").innerHTML + "<span>Acak Putar</span></button>";
@@ -496,6 +521,10 @@ cat >> app/src/main/assets/index.html <<'TAMBAHAN'
   setInterval(() => {
     const now = JSON.parse(Android.status());
     st = now;
+    if (st.repeat !== undefined && st.repeat !== ulangTercatat) {
+      ulangTercatat = isRepeat = st.repeat;
+      el("btn-repeat").classList.toggle("active", isRepeat);
+    }
     el("eq").classList.toggle("on", st.playing);
     el("seek-bar").value = st.dur ? st.pos / st.dur * 100 : 0;
     el("time-current").textContent = formatTime(st.pos / 1000);
