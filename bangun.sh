@@ -1,4 +1,4 @@
-# NyeMus versi 8
+# NyeMus versi 9
 mkdir -p app/src/main/java/id/nyemus/app app/src/main/assets app/src/main/res/mipmap-xxxhdpi
 cat > app/build.gradle <<'SELESAI'
 plugins { id 'com.android.application' version '8.7.3' }
@@ -6,7 +6,7 @@ android {
     namespace 'id.nyemus.app'
     compileSdk 34
     signingConfigs { debug { storeFile file('debug.keystore'); storePassword 'android'; keyAlias 'androiddebugkey'; keyPassword 'android' } }
-    defaultConfig { applicationId 'id.nyemus.app'; minSdk 26; targetSdk 34; versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int); versionName '8' }
+    defaultConfig { applicationId 'id.nyemus.app'; minSdk 26; targetSdk 34; versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int); versionName '9' }
 }
 SELESAI
 cat > settings.gradle <<'SELESAI'
@@ -307,6 +307,7 @@ public class PlayerService extends Service {
         }
         if (a.equals("options")) {
             if (queue.length() == 0) stopSelf();
+            else show(); // gambar ulang notifikasi dengan status ulangi yang baru
             return START_NOT_STICKY;
         }
         if (a.equals("play")) {
