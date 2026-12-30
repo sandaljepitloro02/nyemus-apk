@@ -1566,5 +1566,89 @@ document.addEventListener("DOMContentLoaded", () => {
   }, true);
 });
 </script>
+<style id="playlist">
+.section-title,.playlist-nav{display:none!important}
+.nav-scroll{overflow:visible!important}
+.nav-group{width:100%}
+.nav-group .nav-btn{flex:1;justify-content:center;padding:8px 6px!important;gap:6px}
+.pl-bar{display:flex;flex-wrap:wrap;gap:8px;padding:4px 0 10px}
+.pl-bar button{flex:1;white-space:nowrap;padding:10px 12px;border:0;border-radius:12px;background:var(--bg-elevated);color:var(--accent);font-weight:600;font-size:13px}
+.pl-row{display:flex;justify-content:space-between;align-items:center;width:100%;padding:16px 8px;border:0;border-bottom:1px solid var(--border);background:none;color:var(--text-primary);font-size:15px;font-weight:600;text-align:left}
+.pl-row small{color:var(--text-secondary);font-weight:400;font-size:12px}
+.pl-row b{color:var(--accent);font-size:20px;padding-left:12px}
+</style>
+<script id="playlist-fungsi">
+document.addEventListener("DOMContentLoaded", () => {
+  const chip = document.createElement("button");
+  chip.className = "nav-btn";
+  chip.dataset.view = "pls";
+  chip.innerHTML = SVG_PLAYLIST + "<span>Playlist</span>";
+  document.querySelector(".nav-group").appendChild(chip);
+  chip.onclick = () => { currentView = "pls"; render(); };
+
+  const el = (tag, cls, text) => Object.assign(document.createElement(tag), { className: cls, textContent: text || "" });
+  const simpan = pl => dbPut("playlists", pl).then(render);
+  const row = (kiri, kecil, kanan, klik) => {
+    const b = el("button", "pl-row");
+    const s = el("span", "", kiri);
+    s.append(el("br"), el("small", "", kecil));
+    b.append(s, el("b", "", kanan));
+    b.onclick = klik;
+    return b;
+  };
+  const bar = (...items) => {
+    const d = el("div", "pl-bar");
+    items.forEach(([label, fn]) => { const b = el("button", "", label); b.onclick = fn; d.append(b); });
+    return d;
+  };
+
+  const asli = renderTracks;
+  renderTracks = () => {
+    const tambah = String(currentView).startsWith("add:");
+    const pl = playlists.find(p => p.id === (tambah ? currentView.slice(4) : currentView));
+    chip.innerHTML = SVG_PLAYLIST + "<span>Playlist</span>";
+    chip.classList.toggle("active", currentView === "pls" || !!pl);
+    asli();
+    const judul = document.getElementById("view-title");
+    const daftar = document.querySelector(".track-item, .empty-state")?.parentElement;
+    if (!daftar) return;
+
+    if (currentView === "pls") {
+      judul.textContent = "Playlist";
+      daftar.innerHTML = "";
+      daftar.append(bar(["+ Playlist Baru", () => document.getElementById("btn-new-playlist").click()]));
+      playlists.forEach(p => daftar.append(row(p.name, p.trackIds.length + " lagu", "›", () => { currentView = p.id; render(); })));
+    } else if (tambah && pl) {
+      judul.textContent = "Tambah lagu";
+      daftar.innerHTML = "";
+      daftar.append(bar(["Selesai", () => { currentView = pl.id; render(); }]));
+      const q = searchQuery.trim().toLowerCase();
+      tracks.filter(t => (t.title + " " + t.artist).toLowerCase().includes(q)).forEach(t => {
+        const ada = pl.trackIds.includes(t.id);
+        daftar.append(row(t.title, t.artist, ada ? "✓" : "+", () => {
+          const posisi = daftar.scrollTop;
+          pl.trackIds = ada ? pl.trackIds.filter(i => i !== t.id) : [...pl.trackIds, t.id];
+          simpan(pl).then(() => daftar.scrollTop = posisi);
+        }));
+      });
+    } else if (pl) {
+      const list = getFilteredTracks();
+      daftar.querySelectorAll(".track-item").forEach((item, i) => {
+        const x = el("button", "icon-btn", "−");
+        x.title = "Keluarkan dari playlist";
+        x.style.fontSize = "22px";
+        x.onclick = e => { e.stopPropagation(); pl.trackIds = pl.trackIds.filter(id => id !== list[i].id); simpan(pl); };
+        item.querySelector(".track-actions").append(x);
+      });
+      daftar.querySelector(".empty-state")?.replaceChildren("Playlist masih kosong. Ketuk Tambah Lagu.");
+      daftar.prepend(bar(
+        ["▶ Putar", () => { if (list.length) { if (list[0].id === currentTrackId) btnPlay.click(); else playTrack(list[0].id); } }],
+        ["+ Tambah Lagu", () => { currentView = "add:" + pl.id; render(); }],
+        ["Ganti Nama", () => { const n = prompt("Nama playlist:", pl.name); if (n && n.trim()) { pl.name = n.trim(); simpan(pl); } }]
+      ));
+    }
+  };
+});
+</script>
 </body>
 </html>
